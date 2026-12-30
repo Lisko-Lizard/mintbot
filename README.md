@@ -52,6 +52,22 @@ Add `ping_role` to ping a role on each new request. Run `/mint_setup` again to c
 
 The bot needs View Channel, Send Messages and Embed Links in all three. To keep the request channel clean, take away Send Messages from `@everyone` there; the buttons still work.
 
+## Importing an existing list
+Run `/mint_setup` first. Then council sends the bot a **direct message**:
+
+```
+!mintimport
+1/1 aditin98 394|368
+4/1 <@123456789012345678> 513|255
+25/1 Jdog. -
+```
+
+One mint per line: start date (day/month), player, coords, or `-` if there are no coords yet. The player is a Discord username, display name, server nickname or user ID, and must be in the server.
+
+The bot answers with what it will book, or with every line that needs fixing. Nothing is booked until you click **Import**, and then it books all of them or none. Mints that are over or already booked are skipped, so the list can be sent again. Players get no DM about it. Each mint gets a message in the review channel, where council can change it.
+
+In a server channel, mention the bot first (`@mintbot !mintimport ...`): Discord only shows bots the text of direct messages and mentions.
+
 ## Village links
 Set `WORLD_HOST` in `.env` to your world, e.g. `WORLD_HOST=en123.tribalwars.net`. Coords in announcements, DMs, review messages and the schedule then link to the village in the game. The bot reads the world's public map file about once an hour, so a brand new village can show as plain coords for a while.
 

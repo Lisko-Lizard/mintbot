@@ -97,10 +97,10 @@ class Flow(Base):
         one = await self.b.create("p", "1|2", "2027-01-01")
         two = await self.b.create("q", "1|2", "2027-01-01")
         await self.b.set_card(one, 700, 1)
-        self.assertEqual([r["id"] for r in await self.b.pending_outside(700)], [two])
-        self.assertEqual([r["id"] for r in await self.b.pending_outside(800)], [one, two])
+        self.assertEqual([r["id"] for r in await self.b.cards_to_post(700)], [two])
+        self.assertEqual([r["id"] for r in await self.b.cards_to_post(800)], [one, two])
         await self.b.deny(one, "c", "x")
-        self.assertEqual([r["id"] for r in await self.b.pending_outside(800)], [two])
+        self.assertEqual([r["id"] for r in await self.b.cards_to_post(800)], [two])
 
     async def test_first_decision_wins(self):
         req = await self.b.create("p", "1|2", "2027-01-01")
@@ -242,7 +242,7 @@ class Migration(unittest.IsolatedAsyncioTestCase):
             old.close()
             for _ in range(2):  # the second connect must be a no-op
                 conn = await db.connect(path)
-                self.assertEqual([r["id"] for r in await Bookings(conn).pending_outside(7)], [1])
+                self.assertEqual([r["id"] for r in await Bookings(conn).cards_to_post(7)], [1])
                 await conn.close()
 
 

@@ -44,6 +44,20 @@ def _next_start_day(ts: int) -> int:
     return ts + (FIRST_START - ts) % CYCLE_SECONDS
 
 
+def is_start_day(ts: int) -> bool:
+    return ts == _next_start_day(ts)
+
+
+async def blocking_mint(conn: aiosqlite.Connection, start: int) -> aiosqlite.Row | None:
+    """A mint whose 72h cycle overlaps one beginning at `start`."""
+    async with conn.execute(
+        "SELECT request_id, player_id, starts_at FROM mints "
+        "WHERE status != 'cancelled' AND starts_at < ? AND cooldown_ends_at > ? "
+        "ORDER BY starts_at LIMIT 1", (start + CYCLE_SECONDS, start),
+    ) as cur:
+        return await cur.fetchone()
+
+
 async def next_free_start(conn: aiosqlite.Connection, from_ts: int) -> int:
     """First start day at or after from_ts with a free 72h cycle."""
     start = _next_start_day(from_ts)
@@ -102,7 +116,7 @@ async def resolve_slot(conn: aiosqlite.Connection, requested_date: str) -> SlotR
     today = day_floor(now())
     if start < today:
         reason = "it is in the past"
-    elif start != _next_start_day(start):
+    elif not is_start_day(start):
         reason = "mints only start every third day"
     elif await _blocked_until(conn, start) is not None:
         reason = "it overlaps another mint or its day off"

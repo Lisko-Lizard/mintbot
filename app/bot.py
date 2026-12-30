@@ -13,6 +13,7 @@ from . import announce, db
 from .board import Board
 from .bookings import Bookings
 from .config import Config
+from .importer import mintimport
 from .scheduler import Scheduler
 from .views import PanelView, ReviewButton, panel_embed, review_embed, review_view, say
 from .villages import Villages
@@ -24,7 +25,7 @@ class MintBot(commands.Bot):
     def __init__(self, cfg: Config):
         intents = discord.Intents.default()
         intents.guilds = True
-        super().__init__(command_prefix="!", intents=intents)
+        super().__init__(command_prefix=commands.when_mentioned_or("!"), intents=intents)
         self.cfg = cfg
         self.conn: aiosqlite.Connection | None = None
         self.bookings: Bookings | None = None
@@ -41,6 +42,7 @@ class MintBot(commands.Bot):
         await self.load_notification_channel()
         self.add_view(PanelView())
         self.add_dynamic_items(ReviewButton)
+        self.add_command(mintimport)
         await self.tree.sync()
         self.loop.create_task(self._start_scheduler())
         if self.cfg.board:
@@ -182,8 +184,9 @@ class MintBot(commands.Bot):
             return False
         channel_id = int(settings["review_channel_id"])
         role_id = settings.get("review_ping_role_id")
-        role = discord.Object(int(role_id)) if role_id else None
         r = await self.bookings.get(req_id)
+        # Imported mints are already decided, so there is nobody to ping.
+        role = discord.Object(int(role_id)) if role_id and r["status"] == "pending" else None
         try:
             msg = await self.get_partial_messageable(channel_id).send(
                 content=f"<@&{role_id}>" if role else None,
@@ -281,7 +284,7 @@ async def mint_setup(inter: discord.Interaction, request_channel: discord.TextCh
 
     # Requests made before setup, or waiting in another channel, move to this one.
     posted = 0
-    for r in await bot.bookings.pending_outside(review_channel.id):
+    for r in await bot.bookings.cards_to_post(review_channel.id):
         if await bot.post_review(r["id"]):
             posted += 1
             if r["review_message_id"]:
@@ -289,7 +292,7 @@ async def mint_setup(inter: discord.Interaction, request_channel: discord.TextCh
     text = (f"✅ Request panel: {request_channel.mention}\nReviews: {review_channel.mention}\n"
             f"Notifications: {notification_channel.mention}")
     if posted:
-        text += f"\nPosted {posted} waiting request(s) for review."
+        text += f"\nPosted {posted} request(s) in the review channel."
     await say(inter, text)
 
 
