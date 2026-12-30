@@ -1,7 +1,7 @@
 """Mint-channel announcement strings. UTC everywhere."""
 from __future__ import annotations
 
-from .clock import fmt
+from .clock import fmt, fmt_date
 
 
 def mint_start(player_id: str, coords: str, starts_at: int,
@@ -22,7 +22,7 @@ def mint_end(player_id: str, coords: str, cooldown_ends_at: int,
     )
     if next_player_id and next_starts_at:
         base += (
-            f" Next mint in 24h: <@{next_player_id}> at {next_coords} "
+            f" Next mint: <@{next_player_id}> at {next_coords} "
             f"({fmt(next_starts_at)})."
         )
     else:
@@ -47,6 +47,6 @@ def denied(req_id: int, player_id: str, reason: str) -> str:
 
 def expired(req_id: int, player_id: str, requested_date: str) -> str:
     return (
-        f"Request {req_id} from <@{player_id}> for {requested_date} expired "
+        f"Request {req_id} from <@{player_id}> for {fmt_date(requested_date)} expired "
         f"(not approved before its date passed)."
     )

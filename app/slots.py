@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import aiosqlite
 
-from .clock import now, utc_date, utc_date_to_range
+from .clock import day_ceil, now, utc_date, utc_date_to_range
 
 HOUR = 3600
 MINT_SECONDS = 48 * HOUR
@@ -13,7 +13,6 @@ COOLDOWN_SECONDS = 24 * HOUR
 CYCLE_SECONDS = MINT_SECONDS + COOLDOWN_SECONDS  # 72h
 
 BLOCKING_STATUSES = ("pending", "approved", "scheduled", "started")
-OCCUPYING_MINT_STATUSES = ("scheduled", "started")
 
 
 @dataclass
@@ -24,65 +23,34 @@ class SlotResult:
     next_available: int | None = None
 
 
-async def last_anchor(conn: aiosqlite.Connection) -> int | None:
-    """Epoch of the most recent mint that actually started."""
+async def _blocked_until(conn: aiosqlite.Connection, start: int) -> int | None:
+    """
+    End of the latest mint cycle overlapping a 72h cycle beginning at `start`,
+    or None if that cycle is free. Completed mints count until their cooldown ends.
+    """
     async with conn.execute(
-        "SELECT started_at, starts_at FROM mints "
-        "WHERE status IN ('started','completed') "
-        "ORDER BY COALESCE(started_at, starts_at) DESC LIMIT 1"
+        "SELECT MAX(cooldown_ends_at) AS until FROM mints "
+        "WHERE status != 'cancelled' AND starts_at < ? AND cooldown_ends_at > ?",
+        (start + CYCLE_SECONDS, start),
     ) as cur:
-        row = await cur.fetchone()
-    if row is None:
-        return None
-    return row["started_at"] if row["started_at"] is not None else row["starts_at"]
+        return (await cur.fetchone())["until"]
 
 
-async def occupied_starts(conn: aiosqlite.Connection) -> set[int]:
-    """starts_at values already reserved by scheduled/started mints."""
-    async with conn.execute(
-        "SELECT starts_at FROM mints WHERE status IN (?,?)",
-        OCCUPYING_MINT_STATUSES,
-    ) as cur:
-        return {r["starts_at"] for r in await cur.fetchall()}
-
-
-async def next_free_start(conn: aiosqlite.Connection, from_ts: int | None = None) -> int:
-    """Earliest legal start >= from_ts, skipping occupied slots."""
-    t = from_ts if from_ts is not None else now()
-    anchor = await last_anchor(conn)
-    occupied = await occupied_starts(conn)
-    candidate = t if anchor is None else max(anchor + CYCLE_SECONDS, t)
-    while candidate in occupied:
-        candidate += CYCLE_SECONDS
-    return candidate
+async def next_free_start(conn: aiosqlite.Connection, from_ts: int) -> int:
+    """First 00:00 UTC start on or after from_ts with a free 72h cycle."""
+    start = day_ceil(from_ts)
+    while (until := await _blocked_until(conn, start)) is not None:
+        start = day_ceil(until)
+    return start
 
 
 async def resolve_slot(conn: aiosqlite.Connection, requested_date: str) -> SlotResult:
-    """
-    Assign the first 72h-anchored slot (not already reserved) that lands on
-    requested_date (UTC). Walk forward from max(anchor+72h, now).
-    """
-    day_start, day_end = utc_date_to_range(requested_date)
-    anchor = await last_anchor(conn)
-    occupied = await occupied_starts(conn)
-
-    base = now() if anchor is None else max(anchor + CYCLE_SECONDS, now())
-    t = base
-    if t >= day_end:
-        nxt = base
-        while nxt in occupied:
-            nxt += CYCLE_SECONDS
-        return SlotResult(ok=False, reason="requested date has no free slot",
-                          next_available=nxt)
-    while t < day_end:
-        if day_start <= t < day_end and t not in occupied:
-            return SlotResult(ok=True, starts_at=t)
-        t += CYCLE_SECONDS
-    nxt = base
-    while nxt in occupied:
-        nxt += CYCLE_SECONDS
+    """Book requested_date from 00:00 UTC if its 72h cycle overlaps no other mint."""
+    start, _ = utc_date_to_range(requested_date)
+    if await _blocked_until(conn, start) is None:
+        return SlotResult(ok=True, starts_at=start)
     return SlotResult(ok=False, reason="requested date has no free slot",
-                      next_available=nxt)
+                      next_available=await next_free_start(conn, start))
 
 
 async def player_has_active(conn: aiosqlite.Connection, player_id: str) -> bool:
