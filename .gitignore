@@ -1,0 +1,23 @@
+# Secrets & local config
+.env
+.env.*
+*.token
+secrets/
+
+# Database & runtime data
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# Docker / OS
+.DS_Store
