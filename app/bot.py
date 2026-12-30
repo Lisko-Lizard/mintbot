@@ -323,6 +323,23 @@ async def mint_post_panel(inter: discord.Interaction):
         await inter.response.send_message("Council only.", ephemeral=True); return
     await inter.response.send_message(embed=views.panel_embed(), view=views.PanelView())
 
+@bot.tree.command(name="mint_test_start", description="[Council] Post a test mint-start message")
+@app_commands.describe(coords="Test coords, e.g. 512|487")
+async def mint_test_start(inter: discord.Interaction, coords: str = "512|487"):
+    if not _council(inter):
+        await inter.response.send_message("Council only.", ephemeral=True); return
+    t = now()
+    text = announce.mint_start(
+        str(inter.user.id),
+        bot.villages.link(coords),
+        t,
+        t + MINT_SECONDS,
+        t + CYCLE_SECONDS,
+    )
+    if bot.channel is not None:
+        await bot.channel.send(text)
+    await inter.response.send_message("Test message sent.", ephemeral=True)    
+
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO,
