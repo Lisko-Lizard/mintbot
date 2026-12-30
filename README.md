@@ -23,4 +23,4 @@ Discord bot that schedules mints with a strict 48h mint + 24h cooldown = 72h bet
 5. docker compose logs -f
 
 ## Testing the 72h cycle
-Set TEST_CLOCK_OFFSET_SECONDS (e.g. 259200 for +72h) and restart. Reset to 0 when done.
+Set TEST_CLOCK_OFFSET_SECONDS (e.g. 259200 for +72h) and restart. Reset to 0 when done.# mintbot
