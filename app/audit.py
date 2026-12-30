@@ -1,4 +1,4 @@
-"""Append-only audit log writer."""
+"""Append-only audit log writer. The caller commits."""
 from __future__ import annotations
 
 import json
@@ -30,4 +30,3 @@ async def log(
             json.dumps(details, sort_keys=True) if details is not None else None,
         ),
     )
-    await conn.commit()

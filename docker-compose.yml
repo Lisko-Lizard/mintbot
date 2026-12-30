@@ -9,6 +9,16 @@ services:
       DB_PATH: /app/data/mintbot.db
       MODS_ROLE_NAME: ${MODS_ROLE_NAME:-mods}
       POLL_SECONDS: ${POLL_SECONDS:-30}
+      # Makes coords link to the village (optional), e.g. en123.tribalwars.net
+      WORLD_HOST: ${WORLD_HOST:-}
+      # Forum picture (optional, see README)
+      FTP_HOST: ${FTP_HOST:-}
+      FTP_PORT: ${FTP_PORT:-21}
+      FTP_USER: ${FTP_USER:-}
+      FTP_PASSWORD: ${FTP_PASSWORD:-}
+      FTP_PATH: ${FTP_PATH:-}
+      FTP_TLS: ${FTP_TLS:-true}
+      IMAGE_URL: ${IMAGE_URL:-}
       TEST_CLOCK_OFFSET_SECONDS: ${TEST_CLOCK_OFFSET_SECONDS:-0}
     volumes:
       - ./data:/app/data

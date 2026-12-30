@@ -14,13 +14,18 @@ from .slots import expire_stale_pending
 log = logging.getLogger("mintbot.scheduler")
 
 SendFn = Callable[[str], Awaitable[None]]
+ExpiredFn = Callable[[int], Awaitable[None]]
 
 
 class Scheduler:
-    def __init__(self, db_path: str, channel_send: SendFn, poll_seconds: int = 30):
+    def __init__(self, db_path: str, channel_send: SendFn, poll_seconds: int = 30,
+                 on_expired: ExpiredFn | None = None,
+                 link: Callable[[str], str] = str):
         self.db_path = db_path
         self.send = channel_send
         self.poll_seconds = poll_seconds
+        self.on_expired = on_expired
+        self.link = link  # coords -> clickable coords
         self._stop = asyncio.Event()
 
     async def start(self) -> None:
@@ -76,13 +81,16 @@ class Scheduler:
                 if r:
                     await self.send(announce.expired(rid, r["player_id"],
                                                      r["requested_date"]))
+                if self.on_expired:
+                    await self.on_expired(rid)
 
             async with conn.execute(
                 "SELECT e.id, e.mint_id, e.event_type, m.player_id, m.coords, "
                 "       m.starts_at, m.mint_ends_at, m.cooldown_ends_at "
                 "FROM events e JOIN mints m ON m.id = e.mint_id "
                 "WHERE e.sent_at IS NULL AND e.due_at <= ? "
-                "ORDER BY e.due_at ASC", (now(),)
+                # Back-to-back mints: close the old cooldown before the new start.
+                "ORDER BY e.due_at ASC, e.event_type = 'mint_start' ASC", (now(),)
             ) as cur:
                 due = await cur.fetchall()
 
@@ -99,7 +107,7 @@ class Scheduler:
         et = ev["event_type"]
         if et == "mint_start":
             await self.send(announce.mint_start(
-                ev["player_id"], ev["coords"],
+                ev["player_id"], self.link(ev["coords"]),
                 ev["starts_at"], ev["mint_ends_at"], ev["cooldown_ends_at"]))
             await conn.execute(
                 "UPDATE mints SET status='started', started_at=? "
@@ -121,17 +129,17 @@ class Scheduler:
             nxt = await _next_scheduled(conn)
             if nxt:
                 await self.send(announce.mint_end(
-                    ev["player_id"], ev["coords"], ev["cooldown_ends_at"],
-                    nxt["player_id"], nxt["coords"], nxt["starts_at"]))
+                    ev["player_id"], self.link(ev["coords"]), ev["cooldown_ends_at"],
+                    nxt["player_id"], self.link(nxt["coords"]), nxt["starts_at"]))
             else:
                 await self.send(announce.mint_end(
-                    ev["player_id"], ev["coords"], ev["cooldown_ends_at"]))
+                    ev["player_id"], self.link(ev["coords"]), ev["cooldown_ends_at"]))
 
         elif et == "cooldown_end":
             nxt = await _next_scheduled(conn)
             if nxt:
                 await self.send(announce.cooldown_end(
-                    nxt["player_id"], nxt["coords"], nxt["starts_at"]))
+                    nxt["player_id"], self.link(nxt["coords"]), nxt["starts_at"]))
             else:
                 await self.send(announce.cooldown_end())
 

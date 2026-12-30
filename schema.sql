@@ -17,6 +17,10 @@ CREATE TABLE IF NOT EXISTS requests (
     cancelled_at    INTEGER,
     cancelled_by    TEXT,
     expired_at      INTEGER,
+    note            TEXT,
+    review_channel_id TEXT,
+    review_message_id TEXT,
+    dm_failed       INTEGER NOT NULL DEFAULT 0,
     status          TEXT    NOT NULL DEFAULT 'pending'
         CHECK (status IN ('pending','approved','scheduled','started',
                           'completed','denied','cancelled','expired'))
