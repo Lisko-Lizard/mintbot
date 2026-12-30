@@ -5,40 +5,52 @@ Discord bot that schedules mints with a strict 48h mint + 24h cooldown = 72h bet
 ## How it works
 Everything happens in Discord.
 
-1. **Panel.** Council runs `/mint_setup` once. It posts a panel with three buttons: Request Mint, My Request (see or cancel it) and Schedule.
+1. **Panel.** Council runs `/mint_setup` once to choose the channels. It posts a panel in the request channel with three buttons: Request Mint, My Request (see or cancel it) and Schedule.
 2. **Request.** Request Mint opens a form with start date, coords and an optional note. Only free dates are listed, and the next free one is filled in.
 3. **Review.** The request appears in the review channel with Approve, Deny and Player History buttons. Deny asks for a reason.
 4. **Result.** The player gets a DM and the review message turns green or red. If their DMs are closed, the review message says so.
 
-Replies to buttons are only visible to the person who clicked. Replies to slash commands are visible to everyone, except `/mint_setup` and `/mint_image`.
+On an approved request, council gets buttons to cancel it, change coords, trade spot or start it now. Trade Spot lists the start days and who has booked them: picking a free one moves the mint, picking a booked one makes the two players trade dates. A running mint can still be cancelled by council. Each asks for a reason, which the player gets by DM.
 
-The slash commands follow the same rules: `/mint_request`, `/mint_cancel`, `/mint_status`, `/mint_queue`, `/mint_history`, and for council `/mint_image`, `/mint_approve`, `/mint_deny` and `/mint_override_*`.
+The bot remembers its messages (in `data/mintbot.db`). After a restart it updates the same panel and reviews and posts no new ones.
+
+Replies are only visible to the person who clicked. There are two slash commands, both for council: `/mint_setup` and `/mint_image`.
 
 ## Rules
 - A cycle is three days, starting at 00:00 UTC: mint on days 1 and 2 (ends day 2 at 23:59), day off on day 3. The next mint can start on day 4.
-- Booking: player supplies coords and any UTC date >= today, picked from the list or typed as day and month (1 Jan or 1/1). Any date works as long as its 72h does not overlap another mint. Booking today counts from 00:00 today.
+- Mints only start every third day, counted from 1 Jan 2027: 1, 4, 7, 10 Jan and so on (`FIRST_START` in `app/slots.py`). A player picks from the next 25 free start days. Today can be booked if it is a start day; it counts from 00:00.
+- Start Now is the one exception: it starts a mint today, whatever day it is. Start days it overlaps are skipped; the rest stay the same.
 - Overlap -> rejected at request time with the next free date after the requested one.
 - One active request per player (pending/approved/scheduled/started blocks new requests).
 - A pending request does not hold its date. The first one approved gets it; the form marks dates that overlap a pending request and does not fill them in.
 - The first council decision on a request wins.
 - FIFO by approved_at.
-- Cancellation: unstarted only. Frees the slot. No auto-promotion.
-- Reorder swaps players between the already booked dates.
-- Started mint is immutable.
+- Cancellation: players can cancel until their mint starts, council until it ends. Frees the slot. No auto-promotion. Cancelling a running mint is announced in the notification channel.
+- Trade Spot moves a mint to a free start day, or trades dates with the player who has it. Mints that have started can't be traded.
+- A started mint can only be cancelled, by council. Its date and coords can no longer change.
 - requested_date is never rewritten; assigned starts_at lives on the mints row.
-- Mint announcements go to the mint channel; approvals and denials go to the player by DM. T-24h reminder is merged into the previous mint's end message. Ping on start only.
-- Council = Discord role Council or role mods. Resolved by name at startup; abort if either is missing.
+- Mint announcements go to the notification channel; approvals and denials go to the player by DM. T-24h reminder is merged into the previous mint's end message. Ping on start only.
+- Council = anyone with a role that has "council" in its name, or a role named mod or mods. One of them is enough. More roles can be allowed by id in `EXTRA_APPROVER_ROLE_IDS` (comma-separated).
 - All timestamps UTC, displayed as 1 Jan 00:00 UTC (no year). End times are shown as 23:59.
 
 ## Setup
-1. Create Discord bot + roles Council and mods.
+1. Create Discord bot + a Council role (or mods).
 2. Put DISCORD_TOKEN and MINT_CHANNEL_ID in .env alongside docker-compose.yml.
 3. mkdir -p data
 4. docker compose up -d --build
 5. docker compose logs -f
-6. In Discord, as Council or mods: `/mint_setup panel_channel:#mint review_channel:#council-reviews`. Add `ping_role` to ping a role on each new request. Run it again to change channels.
+6. In Discord, as Council or mods, choose three different channels:
+   `/mint_setup request_channel:#mint-requests review_channel:#mint-council notification_channel:#mint-news`
 
-The bot needs View Channel, Send Messages and Embed Links in both channels. Until `/mint_setup` has been run, reviews go to the mint channel.
+| Channel | What is posted there |
+|---|---|
+| Request | Only the panel with the Request Mint button |
+| Review | New requests with Approve and Deny; keep it private to council |
+| Notification | Mint started, mint ended, day off over, request expired |
+
+Add `ping_role` to ping a role on each new request. Run `/mint_setup` again to change channels; waiting reviews move along, and the panel is kept if its channel stays the same. Requests made before setup are saved and posted for review once it has been run. Until then notifications go to `MINT_CHANNEL_ID`.
+
+The bot needs View Channel, Send Messages and Embed Links in all three. To keep the request channel clean, take away Send Messages from `@everyone` there; the buttons still work.
 
 ## Village links
 Set `WORLD_HOST` in `.env` to your world, e.g. `WORLD_HOST=en123.tribalwars.net`. Coords in announcements, DMs, review messages and the schedule then link to the village in the game. The bot reads the world's public map file about once an hour, so a brand new village can show as plain coords for a while.

@@ -74,6 +74,8 @@ class Scheduler:
         try:
             expired = await expire_stale_pending(conn)
             for rid in expired:
+                if self.on_expired:
+                    await self.on_expired(rid)
                 async with conn.execute(
                     "SELECT player_id, requested_date FROM requests WHERE id=?", (rid,)
                 ) as cur:
@@ -81,8 +83,6 @@ class Scheduler:
                 if r:
                     await self.send(announce.expired(rid, r["player_id"],
                                                      r["requested_date"]))
-                if self.on_expired:
-                    await self.on_expired(rid)
 
             async with conn.execute(
                 "SELECT e.id, e.mint_id, e.event_type, m.player_id, m.coords, "

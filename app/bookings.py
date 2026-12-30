@@ -1,14 +1,14 @@
 """
 Every change to requests and mints goes through here.
 
-Slash commands and buttons call the same methods, so they follow the same
-rules. Writes run one at a time inside a transaction: if two council members
+Writes run one at a time inside a transaction: if two council members
 click at once, the first wins and the second gets a BookingError.
 """
 from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 
 import aiosqlite
@@ -40,6 +40,7 @@ def _unavailable(date: str, res: SlotResult) -> str:
 class Bookings:
     def __init__(self, conn: aiosqlite.Connection):
         self.conn = conn
+        self.on_change: Callable[[], None] | None = None  # called after every saved change
         self._lock = asyncio.Lock()
 
     @asynccontextmanager
@@ -52,6 +53,8 @@ class Bookings:
             except BaseException:
                 await self.conn.rollback()
                 raise
+        if self.on_change:
+            self.on_change()
 
     async def _one(self, sql: str, args: tuple = ()) -> aiosqlite.Row | None:
         async with self.conn.execute(sql, args) as cur:
@@ -92,10 +95,19 @@ class Bookings:
             "cooldown_ends_at, status FROM mints "
             "WHERE status IN ('started','scheduled') ORDER BY starts_at ASC")
 
-    async def pending_without_card(self) -> list[int]:
-        return [r["id"] for r in await self._all(
-            "SELECT id FROM requests WHERE status='pending' "
-            "AND review_message_id IS NULL ORDER BY id")]
+    async def pending_outside(self, channel_id: int) -> list[aiosqlite.Row]:
+        """Pending requests with no review card in the given channel."""
+        return await self._all(
+            "SELECT id, review_channel_id, review_message_id FROM requests "
+            "WHERE status='pending' AND (review_message_id IS NULL "
+            "OR review_channel_id != ?) ORDER BY id", (str(channel_id),))
+
+    async def open_cards(self) -> list[aiosqlite.Row]:
+        """Requests with a review card that council can still act on."""
+        return await self._all(
+            "SELECT r.id FROM requests r LEFT JOIN mints m ON m.request_id = r.id "
+            "WHERE r.review_message_id IS NOT NULL "
+            "AND (r.status = 'pending' OR m.status IN ('scheduled','started')) ORDER BY r.id")
 
     # --- player actions ------------------------------------------------
 
@@ -126,6 +138,11 @@ class Bookings:
             active = await self.active_for(player_id)
             if active is None or (req_id is not None and active["id"] != req_id):
                 raise BookingError("You have no request to cancel.")
+            # A due mint may wait a few seconds for the scheduler to announce it.
+            if active["mint_id"] is not None and (
+                    active["mint_status"] != "scheduled" or active["starts_at"] <= now()):
+                raise BookingError(
+                    "That mint has already started. Only council can cancel it now.")
             await self._cancel(active, player_id)
             await audit.log(self.conn, actor_id=player_id, actor_type="player",
                             action="request_cancelled", target_id=active["id"])
@@ -185,13 +202,14 @@ class Bookings:
 
     # --- council overrides ---------------------------------------------
 
-    async def force_start(self, actor_id: str, reason: str) -> aiosqlite.Row:
+    async def force_start(self, req_id: int, actor_id: str, reason: str) -> None:
+        """Start a mint today. Only the next one in line, so it can't jump over others."""
         async with self._write():
             m = await self._one(
-                "SELECT id, request_id, player_id, coords FROM mints "
+                "SELECT id, request_id FROM mints "
                 "WHERE status='scheduled' ORDER BY starts_at ASC LIMIT 1")
-            if m is None:
-                raise BookingError("No scheduled mint to force-start.")
+            if m is None or m["request_id"] != req_id:
+                raise BookingError("Only the next mint in line can be started now.")
             ts = now()
             start = day_floor(ts)  # cycles always run from 00:00 UTC
             await self._move(m["id"], start)
@@ -200,44 +218,52 @@ class Bookings:
             await audit.log(self.conn, actor_id=actor_id, actor_type="council",
                             action="override_force_start", target_id=m["id"],
                             details={"reason": reason, "forced_at": ts})
-        return m
 
-    async def reorder(self, req_id: int, position: int, actor_id: str,
-                      reason: str) -> tuple[int, list[int]]:
+    async def change_date(self, req_id: int, date: str, trade_with: int | None,
+                          actor_id: str, reason: str) -> list[int]:
         """
-        Move a mint to another place in line. The booked dates stay as they are
-        and only who gets which one changes. Returns the new position and the
+        Move a mint to another date. `trade_with` is the request council saw on
+        that date (None if it was free); the two trade dates. Returns the
         requests whose date changed.
         """
         async with self._write():
-            sched = await self._all(
-                "SELECT id, request_id, starts_at FROM mints "
-                "WHERE status='scheduled' ORDER BY starts_at ASC")
-            moved = next((m for m in sched if m["request_id"] == req_id), None)
-            if moved is None:
-                raise BookingError("Request is not scheduled.")
-            pos = max(1, min(position, len(sched)))
-            order = [m for m in sched if m is not moved]
-            order.insert(pos - 1, moved)
-            changed = []
-            for m, slot in zip(order, [m["starts_at"] for m in sched]):
-                if m["starts_at"] != slot:
-                    await self._move(m["id"], slot)
-                    changed.append(m["request_id"])
+            r, ts = await self.get(req_id), now()
+            if r is None or r["mint_status"] != "scheduled" or r["starts_at"] <= ts:
+                raise BookingError("That mint has already started or is no longer booked.")
+            start = day_start(date)
+            other = await self._one(
+                "SELECT id, request_id FROM mints WHERE status='scheduled' "
+                "AND starts_at=? AND starts_at > ? AND request_id != ?", (start, ts, req_id))
+            if (other["request_id"] if other else None) != trade_with:
+                raise BookingError(f"Who has {fmt_day(start)} changed while the form was open. "
+                                   "Nothing was moved; please try again.")
+            changed = [req_id]
+            if other:
+                await self._move(other["id"], r["starts_at"])
+                changed.append(trade_with)
+            else:
+                res = await resolve_slot(self.conn, date)
+                if not res.ok:
+                    raise BookingError(_unavailable(date, res))
+            await self._move(r["mint_id"], start)
             await audit.log(self.conn, actor_id=actor_id, actor_type="council",
-                            action="override_reorder", target_id=req_id,
-                            details={"reason": reason, "position": pos})
-        return pos, changed
+                            action="override_change_date", target_id=req_id,
+                            details={"reason": reason, "from": r["starts_at"], "to": start,
+                                     "traded_with": trade_with})
+        return changed
 
-    async def cancel_scheduled(self, req_id: int, actor_id: str, reason: str) -> None:
+    async def cancel_mint(self, req_id: int, actor_id: str, reason: str) -> bool:
+        """Cancel a booked or running mint. Returns whether it was running."""
         async with self._write():
             r = await self.get(req_id)
-            if r is None or r["mint_status"] != "scheduled":
-                raise BookingError("No unstarted scheduled mint for that request.")
+            if (r is None or r["mint_status"] not in ("scheduled", "started")
+                    or r["mint_ends_at"] <= now()):
+                raise BookingError("That mint is already over or no longer booked.")
             await self._cancel(r, actor_id)
             await audit.log(self.conn, actor_id=actor_id, actor_type="council",
                             action="override_cancel", target_id=req_id,
                             details={"reason": reason})
+        return r["starts_at"] <= now()
 
     async def change_coords(self, req_id: int, coords: str, actor_id: str,
                             reason: str) -> tuple[str, str]:
@@ -288,10 +314,6 @@ class Bookings:
 
     async def _cancel(self, r: aiosqlite.Row, actor_id: str) -> None:
         if r["mint_id"] is not None:
-            # A due mint may wait a few seconds for the scheduler to announce it.
-            if r["mint_status"] != "scheduled" or r["starts_at"] <= now():
-                raise BookingError(
-                    "That mint has already started; it cannot be cancelled.")
             await self.conn.execute(
                 "UPDATE mints SET status='cancelled' WHERE id=?", (r["mint_id"],))
             await self.conn.execute(

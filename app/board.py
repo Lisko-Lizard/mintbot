@@ -224,6 +224,7 @@ class Board:
         self.poll_seconds = poll_seconds
         self._uploaded: tuple | None = None  # what the picture on the server shows
         self._lock = asyncio.Lock()
+        self._changed = asyncio.Event()
 
     async def update(self, force: bool = False) -> bool:
         """Upload a new picture if anything on it changed. Raises if that fails."""
@@ -241,10 +242,18 @@ class Board:
             log.info("schedule picture uploaded (%d bytes)", len(data))
             return True
 
+    def booking_changed(self) -> None:
+        """Check the picture now instead of at the next poll."""
+        self._changed.set()
+
     async def run(self) -> None:
-        """Keep the picture current. Waits longer after each failure in a row."""
+        """
+        Keep the picture current: right after a booking changes, and on every
+        poll for what changes with time. Waits longer after each failure in a row.
+        """
         delay = self.poll_seconds
         while True:
+            self._changed.clear()
             try:
                 await self.update()
                 delay = self.poll_seconds
@@ -252,4 +261,7 @@ class Board:
                 delay = min(delay * 2, MAX_RETRY_SECONDS)
                 log.error("schedule picture not updated, retrying in %ss: %s: %s",
                           delay, type(e).__name__, e)
-            await asyncio.sleep(delay)
+            try:
+                await asyncio.wait_for(self._changed.wait(), delay)
+            except TimeoutError:
+                pass

@@ -30,6 +30,15 @@ def mint_end(player_id: str, coords: str, cooldown_ends_at: int,
     return base
 
 
+def cancelled(player_id: str, coords: str, next_player_id: str | None = None,
+              next_coords: str | None = None, next_starts_at: int | None = None) -> str:
+    """For a mint that was already running, so its start was announced."""
+    base = f"Council cancelled the running mint of <@{player_id}> at {coords}."
+    if next_player_id and next_starts_at:
+        return base + f" Next mint: <@{next_player_id}> at {next_coords} ({fmt(next_starts_at)})."
+    return base + " Queue empty."
+
+
 def cooldown_end(next_player_id: str | None = None,
                  next_coords: str | None = None,
                  next_starts_at: int | None = None) -> str:

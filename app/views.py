@@ -10,7 +10,7 @@ import discord
 
 from .bookings import BookingError, when
 from .clock import day_floor, day_start, fmt, fmt_day, fmt_end, now, utc_date
-from .slots import CYCLE_SECONDS, MINT_SECONDS, contested, free_starts
+from .slots import CYCLE_SECONDS, MINT_SECONDS, contested, free_starts, trade_dates
 
 if TYPE_CHECKING:
     from .bot import MintBot
@@ -25,20 +25,12 @@ MAX_OPTIONS = 25  # Discord's limit for one dropdown
 MAX_ROWS = 15  # keeps the schedule under Discord's text limit
 
 
-def is_private(inter: discord.Interaction) -> bool:
-    """Everyone sees replies to slash commands; replies to buttons and forms are private."""
-    return inter.type is not discord.InteractionType.application_command
-
-
-async def say(inter: discord.Interaction, text: str = "", private: bool | None = None,
-              **kwargs) -> None:
-    """Reply, whether or not the interaction was already answered."""
-    if private is None:
-        private = is_private(inter)
+async def say(inter: discord.Interaction, text: str = "", **kwargs) -> None:
+    """Reply so that only the person who clicked sees it."""
     if inter.response.is_done():
-        await inter.followup.send(text, ephemeral=private, **kwargs)
+        await inter.followup.send(text, ephemeral=True, **kwargs)
     else:
-        await inter.response.send_message(text, ephemeral=private, **kwargs)
+        await inter.response.send_message(text, ephemeral=True, **kwargs)
 
 
 # --- embeds ------------------------------------------------------------
@@ -129,6 +121,10 @@ async def schedule_embed(bot: "MintBot") -> discord.Embed:
 
 class RequestModal(discord.ui.Modal, title="Request a Mint"):
     def __init__(self, starts: list[int], contested: set[int]):
+        """
+        `starts` are the free dates, soonest first. Pre-selects the soonest one
+        nobody else is waiting for, so players don't all get the same date.
+        """
         first = next((t for t in starts if t not in contested), starts[0])
         super().__init__(timeout=900)
         self.date = discord.ui.Select(
@@ -151,31 +147,26 @@ class RequestModal(discord.ui.Modal, title="Request a Mint"):
                                        component=self.note))
 
     async def on_submit(self, inter: discord.Interaction) -> None:
-        await submit_request(inter, self.coords.value, self.date.values[0], self.note.value)
+        bot: MintBot = inter.client
+        date = self.date.values[0]
+        await inter.response.defer(ephemeral=True, thinking=True)
+        try:
+            req_id = await bot.bookings.create(
+                str(inter.user.id), self.coords.value, date, self.note.value)
+        except BookingError as e:
+            await say(inter, f"❌ {e}")
+            return
+        if await bot.post_review(req_id):
+            tail = "Council will review it and you'll get the answer by DM."
+        else:
+            tail = ("⚠️ It is saved, but council can't see it yet. Ask them to choose a "
+                    "review channel with `/mint_setup`; waiting requests are posted there.")
+        r = await bot.bookings.get(req_id)
+        await say(inter, f"✅ You requested mint #{req_id} for **{fmt_day(day_start(date))}** "
+                         f"at {bot.villages.link(r['coords'])}. {tail}")
 
 
-async def submit_request(inter: discord.Interaction, coords: str, date: str,
-                         note: str | None = None) -> None:
-    """Shared by the form and /mint_request."""
-    bot: MintBot = inter.client
-    await inter.response.defer(ephemeral=True, thinking=True)
-    try:
-        req_id = await bot.bookings.create(str(inter.user.id), coords, date, note)
-    except BookingError as e:
-        await say(inter, f"❌ {e}", private=True)
-        return
-    if await bot.post_review(req_id):
-        tail = "Council will review it and the answer comes by DM."
-    else:
-        tail = ("⚠️ It is saved, but I couldn't post it for review. Please tell council "
-                f"to use `/mint_approve {req_id}`.")
-    r = await bot.bookings.get(req_id)
-    await say(inter, f"✅ <@{inter.user.id}> requested mint #{req_id} for "
-                     f"**{fmt_day(day_start(date))}** at {bot.villages.link(r['coords'])}. "
-                     f"{tail}", private=True)
-
-
-# --- public panel (ephemeral view) -------------------------------------
+# --- public panel ------------------------------------------------------
 
 class PanelView(discord.ui.View):
     """Fixed custom_ids, so a posted panel keeps working after restarts."""
@@ -189,7 +180,7 @@ class PanelView(discord.ui.View):
         bot: MintBot = inter.client
         if await bot.bookings.active_for(str(inter.user.id)):
             await say(inter, "You already have an active or pending mint request. "
-                             "Use **My Request** to see or cancel it.", private=True)
+                             "Use **My Request** to see or cancel it.")
             return
         starts = await free_starts(bot.conn, MAX_OPTIONS)
         await inter.response.send_modal(
@@ -201,24 +192,24 @@ class PanelView(discord.ui.View):
         bot: MintBot = inter.client
         r = await bot.bookings.active_for(str(inter.user.id))
         if r is None:
-            await say(inter, "You have no active mint request.", private=True)
+            await say(inter, "You have no active mint request.")
             return
         start, village = r["starts_at"], bot.villages.link(r["coords"])
         if start is None:
             await say(inter, f"⏳ Request #{r['id']} at {village} is waiting for "
                              f"review: {when(day_start(r['requested_date']))}.",
-                      view=CancelView(r["id"]), private=True)
+                      view=CancelView(r["id"]))
         elif start > now():
             await say(inter, f"✅ Request #{r['id']} at {village} is approved: "
-                             f"{when(start)}.", view=CancelView(r["id"]), private=True)
+                             f"{when(start)}.", view=CancelView(r["id"]))
         else:
             await say(inter, f"⛏️ Your mint at {village} is running until "
-                             f"{fmt_end(r['mint_ends_at'])}.", private=True)
+                             f"{fmt_end(r['mint_ends_at'])}.")
 
     @discord.ui.button(label="Schedule", emoji="📅", custom_id="mint:panel:schedule",
                        style=discord.ButtonStyle.secondary)
     async def schedule(self, inter: discord.Interaction, _: discord.ui.Button):
-        await say(inter, embed=await schedule_embed(inter.client), private=True)
+        await say(inter, embed=await schedule_embed(inter.client))
 
 
 class CancelView(discord.ui.View):
@@ -244,11 +235,25 @@ _BUTTONS = {
     "approve": ("Approve", "✅", discord.ButtonStyle.success),
     "deny": ("Deny", "✖️", discord.ButtonStyle.danger),
     "history": ("Player History", "📜", discord.ButtonStyle.secondary),
+    # Once approved, until the mint starts (Cancel Mint: until it ends):
+    "cancel": ("Cancel Mint", "🚫", discord.ButtonStyle.danger),
+    "coords": ("Change Coords", "📍", discord.ButtonStyle.secondary),
+    "move": ("Trade Spot", "🔁", discord.ButtonStyle.secondary),
+    "start": ("Start Now", "⏩", discord.ButtonStyle.secondary),
 }
+_MANAGE = ("cancel", "coords", "move", "start")
+
+
+def _can_manage(r: aiosqlite.Row) -> bool:
+    return r["mint_status"] == "scheduled" and r["starts_at"] > now()
+
+
+def _can_cancel(r: aiosqlite.Row) -> bool:
+    return r["mint_status"] in ("scheduled", "started") and r["mint_ends_at"] > now()
 
 
 class ReviewButton(discord.ui.DynamicItem[discord.ui.Button],
-                   template=r"mint:(?P<action>approve|deny|history):(?P<id>\d+)"):
+                   template=rf"mint:(?P<action>{'|'.join(_BUTTONS)}):(?P<id>\d+)"):
     """The request id is in the custom_id, so cards keep working after restarts."""
 
     def __init__(self, action: str, req_id: int, disabled: bool = False):
@@ -266,7 +271,7 @@ class ReviewButton(discord.ui.DynamicItem[discord.ui.Button],
     async def interaction_check(self, inter: discord.Interaction) -> bool:
         if inter.client.is_council(inter.user):
             return True
-        await say(inter, "Council only.", private=True)
+        await say(inter, "Council only.")
         return False
 
     async def callback(self, inter: discord.Interaction) -> None:
@@ -276,12 +281,21 @@ class ReviewButton(discord.ui.DynamicItem[discord.ui.Button],
             return
         r = await bot.bookings.get(self.req_id)
         if r is None:
-            await say(inter, f"There is no request #{self.req_id}.", private=True)
+            await say(inter, f"There is no request #{self.req_id}.")
         elif self.action == "history":
             rows = await bot.bookings.recent_decisions(r["player_id"], limit=15)
             await say(inter, embed=discord.Embed(
                 title="Player History", colour=INDIGO,
-                description=f"<@{r['player_id']}>\n{decision_lines(rows)}"), private=True)
+                description=f"<@{r['player_id']}>\n{decision_lines(rows)}"))
+        elif self.action in _MANAGE:
+            if _can_manage(r) or (self.action == "cancel" and _can_cancel(r)):
+                dates = await _date_options(bot, r["id"]) if self.action == "move" else None
+                await inter.response.send_modal(ManageModal(self.action, r, dates))
+            else:
+                await say(inter, "That mint is already over or no longer booked."
+                          if self.action == "cancel" or not _can_cancel(r)
+                          else "That mint has already started. It can only be cancelled now.")
+                await bot.refresh_review(self.req_id)
         elif r["status"] != "pending":
             await deny_request(inter, self.req_id, "")  # explains who decided, and refreshes
         else:
@@ -289,10 +303,16 @@ class ReviewButton(discord.ui.DynamicItem[discord.ui.Button],
 
 
 def review_view(r: aiosqlite.Row) -> discord.ui.View:
-    decided = r["status"] != "pending"
     view = discord.ui.View(timeout=None)
-    view.add_item(ReviewButton("approve", r["id"], decided))
-    view.add_item(ReviewButton("deny", r["id"], decided))
+    if _can_manage(r):
+        for action in _MANAGE:
+            view.add_item(ReviewButton(action, r["id"]))
+    elif _can_cancel(r):
+        view.add_item(ReviewButton("cancel", r["id"]))
+    else:
+        decided = r["status"] != "pending"
+        view.add_item(ReviewButton("approve", r["id"], decided))
+        view.add_item(ReviewButton("deny", r["id"], decided))
     view.add_item(ReviewButton("history", r["id"]))
     return view
 
@@ -310,44 +330,123 @@ class DenyModal(discord.ui.Modal, title="Deny Mint Request"):
         await deny_request(inter, self.req_id, self.reason.value)
 
 
+async def _date_options(bot: "MintBot", req_id: int) -> list[discord.SelectOption]:
+    """Dates a mint can move to, and who has the booked ones."""
+    dates = await trade_dates(bot.conn, req_id, MAX_OPTIONS)
+    wanted = await contested(bot.conn, [t for t, m in dates if m is None])
+    names = await bot.player_names({int(m["player_id"]) for _, m in dates if m})
+    options = []
+    for t, m in dates:
+        if m:
+            who = names[int(m["player_id"])]
+            label = f"{fmt_day(t)}: booked by {who}"
+            text = f"Trade dates with {who} ({m['coords']})"
+        else:
+            label = f"{fmt_day(t)}: free"
+            text = f"Ends {fmt_end(t + MINT_SECONDS)}"
+            if t <= now():
+                text = "Today, so the mint starts right away"
+            elif t in wanted:
+                text += " (a pending request wants this date)"
+        # Carries who had the date, so a trade is never made with someone else.
+        options.append(discord.SelectOption(
+            label=label[:100], description=text[:100],
+            value=f"{utc_date(t)}:{m['request_id'] if m else ''}"))
+    return options
+
+
+class ManageModal(discord.ui.Modal):
+    """Asks for the reason, and the new value where there is one."""
+
+    def __init__(self, action: str, r: aiosqlite.Row,
+                 dates: list[discord.SelectOption] | None = None):
+        super().__init__(title=f"{_BUTTONS[action][0]}: request #{r['id']}", timeout=900)
+        self.action, self.req_id = action, r["id"]
+        self.value = None
+        if action == "coords":
+            self.value = discord.ui.TextInput(default=r["coords"], max_length=20)
+            self.add_item(discord.ui.Label(text="New coords", component=self.value))
+        elif action == "move":
+            self.value = discord.ui.Select(placeholder="Pick a date", options=dates)
+            self.add_item(discord.ui.Label(
+                text="New date", component=self.value,
+                description=f"Now {fmt_day(r['starts_at'])}. If the date is booked, "
+                            "the two players trade dates."))
+        self.reason = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph, max_length=500)
+        note = "Sent by DM to every player whose date changes." if action == "move" \
+            else "Sent to the player by DM."
+        if action == "cancel" and r["starts_at"] <= now():
+            note += " This mint is running now. Its dates become free again."
+        if action == "start":
+            note += " Starts even if another mint or day off is still running."
+        self.add_item(discord.ui.Label(text="Reason", description=note, component=self.reason))
+
+    async def on_submit(self, inter: discord.Interaction) -> None:
+        bot: MintBot = inter.client
+        await inter.response.defer(ephemeral=True, thinking=True)
+        try:
+            news = await self._apply(bot, str(inter.user.id))
+        except BookingError as e:
+            await bot.refresh_review(self.req_id)
+            await say(inter, f"❌ {e}")
+            return
+        for req_id, text in news.items():
+            await bot.finish_decision(
+                await bot.bookings.get(req_id),
+                f"Your mint request #{req_id} {text}\nReason: {self.reason.value}")
+        await say(inter, "Done.\n" + "\n".join(f"Request #{i} {t}" for i, t in news.items()))
+
+    async def _apply(self, bot: "MintBot", actor: str) -> dict[int, str]:
+        """Do it. Returns what to tell the players, by request id."""
+        req_id, reason, bookings = self.req_id, self.reason.value, bot.bookings
+        if self.action == "cancel":
+            if await bookings.cancel_mint(req_id, actor, reason):
+                await bot.announce_cancelled(await bookings.get(req_id))
+            return {req_id: "was cancelled by council."}
+        if self.action == "coords":
+            old, new = await bookings.change_coords(req_id, self.value.value, actor, reason)
+            return {req_id: f"was changed from `{old}` to {bot.villages.link(new)}."}
+        if self.action == "start":
+            await bookings.force_start(req_id, actor, reason)
+            changed = [req_id]
+        else:
+            date, _, other = self.value.values[0].partition(":")
+            changed = await bookings.change_date(
+                req_id, date, int(other) if other else None, actor, reason)
+        return {i: f"was moved: {when((await bookings.get(i))['starts_at'])}."
+                for i in changed}
+
+
 async def approve_request(inter: discord.Interaction, req_id: int) -> None:
-    """Shared by the button and /mint_approve."""
     bot: MintBot = inter.client
     await inter.response.defer(ephemeral=True, thinking=True)
     try:
         start = await bot.bookings.approve(req_id, str(inter.user.id))
     except BookingError as e:
         await bot.refresh_review(req_id)
-        await say(inter, f"❌ {e}", private=True)
+        await say(inter, f"❌ {e}")
         return
     r = await bot.bookings.get(req_id)
     village = bot.villages.link(r["coords"])
     await bot.finish_decision(
         r, f"✅ Your mint request #{req_id} at {village} was approved: {when(start)}.")
-    # Public channel announcement (posted via bot channel, not ephemeral)
-    if bot.channel is not None:
-        await bot.channel.send(
-            f"Approved #{req_id}: <@{r['player_id']}> {village} {when(start)} "
-            f"(approved by <@{inter.user.id}>).")
-    await say(inter, f"Approved #{req_id}.", private=True)
+    await say(inter, f"Approved #{req_id}: <@{r['player_id']}> {village} {when(start)} "
+                     f"(approved by <@{inter.user.id}>).")
 
 
 async def deny_request(inter: discord.Interaction, req_id: int, reason: str) -> None:
-    """Shared by the pop-up and /mint_deny."""
     bot: MintBot = inter.client
     await inter.response.defer(ephemeral=True, thinking=True)
     try:
         await bot.bookings.deny(req_id, str(inter.user.id), reason)
     except BookingError as e:
         await bot.refresh_review(req_id)
-        await say(inter, f"❌ {e}", private=True)
+        await say(inter, f"❌ {e}")
         return
     r = await bot.bookings.get(req_id)
     await bot.finish_decision(
         r, f"❌ Your mint request #{req_id} for {fmt_day(day_start(r['requested_date']))} "
            f"was denied. Reason: {reason}")
-    if bot.channel is not None:
-        await bot.channel.send(
-            f"Denied #{req_id} from <@{r['player_id']}>, by <@{inter.user.id}>. "
-            f"Reason: {reason}")
-    await say(inter, f"Denied #{req_id}.", private=True)
+    await say(inter, f"Denied #{req_id} from <@{r['player_id']}>, by <@{inter.user.id}>. "
+                     f"Reason: {reason}")
