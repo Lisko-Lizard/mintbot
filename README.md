@@ -1,4 +1,4 @@
-# mintbot — Tribal Wars 1 Minting Bot
+# mintbot — TW Minting scheduler bot
 
 Discord bot that schedules mints with a strict 48h mint + 24h cooldown = 72h between starts rule, persistent FIFO queue, council overrides, and restart-safe notifications.
 
