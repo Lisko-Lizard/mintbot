@@ -13,7 +13,7 @@ from .clock import day_floor, fmt, fmt_date, now, parse_date
 from .config import Config
 from .scheduler import Scheduler
 from .slots import (
-    CYCLE_SECONDS, MINT_SECONDS,
+    COOLDOWN_SECONDS, CYCLE_SECONDS, MINT_SECONDS,
     resolve_slot, validate_request,
 )
 
@@ -30,6 +30,8 @@ class MintBot(commands.Bot):
         self.scheduler: Scheduler | None = None
         self.council_role_id: int | None = None
         self.mods_role_id: int | None = None
+        self.council_role_ids: set[int] = set()
+        self.mods_role_ids: set[int] = set()
         self.channel: discord.TextChannel | None = None
 
     async def setup_hook(self) -> None:
@@ -45,13 +47,12 @@ class MintBot(commands.Bot):
             self.channel = ch
         else:
             log.error("MINT_CHANNEL_ID %s is not a text channel", self.cfg.mint_channel_id)
+
     async def _resolve_roles(self) -> None:
         guild = next(iter(self.guilds), None)
         if guild is None:
             raise RuntimeError("Bot is not in any guild")
 
-        # Match role names case-insensitively, and treat any role containing
-        # "council" or named "mods"/"mod" as council-capable.
         want_council = self.cfg.council_role_name.lower()
         want_mods = self.cfg.mods_role_name.lower()
 
@@ -72,10 +73,8 @@ class MintBot(commands.Bot):
                 f"(or 'Mods'). Found: {sorted(r.name for r in guild.roles)}"
             )
 
-        # Save all matching IDs so any of them grants council powers.
         self.council_role_ids = {r.id for r in found_council}
         self.mods_role_ids = {r.id for r in found_mods}
-        # Backwards-compatible single IDs (first match)
         self.council_role_id = found_council[0].id
         self.mods_role_id = found_mods[0].id
 
@@ -84,6 +83,7 @@ class MintBot(commands.Bot):
             [(r.id, r.name) for r in found_council],
             [(r.id, r.name) for r in found_mods],
         )
+
     async def _start_scheduler(self) -> None:
         await self.wait_until_ready()
         self.scheduler = Scheduler(self.cfg.db_path, self._send_channel,
@@ -97,25 +97,27 @@ class MintBot(commands.Bot):
         await self.channel.send(text)
 
     def is_council(self, member: discord.Member) -> bool:
-        return any(r.id in {self.council_role_id, self.mods_role_id}
-                   for r in member.roles)
+        allowed = self.council_role_ids | self.mods_role_ids
+        return any(r.id in allowed for r in member.roles)
 
     async def schedule_mint(self, req_id: int, player_id: str,
                             coords: str, starts_at: int) -> int:
         anchor = starts_at - CYCLE_SECONDS
+        mint_ends_at = starts_at + MINT_SECONDS
+        cooldown_ends_at = mint_ends_at + COOLDOWN_SECONDS
         async with self.conn.execute(
             "INSERT INTO mints (request_id, player_id, coords, anchor_at, "
             "starts_at, mint_ends_at, cooldown_ends_at, status) "
             "VALUES (?,?,?,?,?,?,?, 'scheduled')",
             (req_id, player_id, coords, anchor, starts_at,
-             starts_at + MINT_SECONDS, starts_at + CYCLE_SECONDS),
+             mint_ends_at, cooldown_ends_at),
         ) as cur:
             mint_id = cur.lastrowid
         await self.conn.execute(
             "UPDATE requests SET status='scheduled' WHERE id=?", (req_id,))
         for et, due in (("mint_start", starts_at),
-                        ("mint_end", starts_at + MINT_SECONDS),
-                        ("cooldown_end", starts_at + CYCLE_SECONDS)):
+                        ("mint_end", mint_ends_at),
+                        ("cooldown_end", cooldown_ends_at)):
             await self.conn.execute(
                 "INSERT OR IGNORE INTO events (mint_id, event_type, due_at) "
                 "VALUES (?,?,?)", (mint_id, et, due))
@@ -137,7 +139,7 @@ async def mint_request(inter: discord.Interaction, coords: str, date: str):
     parsed = parse_date(date)
     if parsed is None:
         await inter.response.send_message(
-            "Invalid date. Use day and month, e.g. 1 Jan or 1/1.", ephemeral=True)
+            "Invalid date. Use day and month, e.g. 1 Jan or 1/1.")
         return
     date = parsed
     res = await validate_request(bot.conn, str(inter.user.id), date)
@@ -145,7 +147,7 @@ async def mint_request(inter: discord.Interaction, coords: str, date: str):
         msg = f"Request rejected: {res.reason}."
         if res.next_available:
             msg += f" Next available: {fmt(res.next_available)}."
-        await inter.response.send_message(msg, ephemeral=True)
+        await inter.response.send_message(msg)
         return
     ts = now()
     async with bot.conn.execute(
@@ -160,9 +162,8 @@ async def mint_request(inter: discord.Interaction, coords: str, date: str):
                     details={"coords": coords, "date": date,
                              "assigned_starts_at": res.starts_at})
     await inter.response.send_message(
-        f"Request #{req_id} for {fmt_date(date)} at {coords}. "
-        f"Assigned slot: {fmt(res.starts_at)}. Awaiting council approval.",
-        ephemeral=True)
+        f"<@{inter.user.id}> requested mint #{req_id} for {fmt_date(date)} at {coords}. "
+        f"Assigned slot: {fmt(res.starts_at)}. Awaiting council approval.")
 
 
 @bot.tree.command(name="mint_cancel", description="Cancel your unstarted request/mint")
@@ -174,7 +175,7 @@ async def mint_cancel(inter: discord.Interaction):
     ) as cur:
         row = await cur.fetchone()
     if row is None:
-        await inter.response.send_message("No cancellable request.", ephemeral=True)
+        await inter.response.send_message("No cancellable request.")
         return
     req_id = row["id"]
     async with bot.conn.execute(
@@ -183,7 +184,7 @@ async def mint_cancel(inter: discord.Interaction):
         m = await cur.fetchone()
     if m is not None and m["status"] in ("started", "completed"):
         await inter.response.send_message(
-            "That mint has already started; it cannot be cancelled.", ephemeral=True)
+            "That mint has already started; it cannot be cancelled.")
         return
     ts = now()
     await bot.conn.execute(
@@ -197,8 +198,7 @@ async def mint_cancel(inter: discord.Interaction):
     await audit.log(bot.conn, actor_id=str(inter.user.id), actor_type="player",
                     action="request_cancelled", target_id=req_id)
     await inter.response.send_message(
-        f"Request #{req_id} cancelled. Slot freed.",
-        ephemeral=True)
+        f"<@{inter.user.id}> cancelled request #{req_id}. Slot freed.")
 
 
 @bot.tree.command(name="mint_status", description="Show current mint and scheduled queue")
@@ -254,13 +254,15 @@ async def mint_history(inter: discord.Interaction, n: int = 10):
 @app_commands.describe(req_id="Request id")
 async def mint_approve(inter: discord.Interaction, req_id: int):
     if not _council(inter):
-        await inter.response.send_message("Council only.", ephemeral=True); return
+        await inter.response.send_message("Council only.")
+        return
     async with bot.conn.execute(
         "SELECT * FROM requests WHERE id=? AND status='pending'", (req_id,)
     ) as cur:
         r = await cur.fetchone()
     if r is None:
-        await inter.response.send_message("No such pending request.", ephemeral=True); return
+        await inter.response.send_message("No such pending request.")
+        return
     res = await resolve_slot(bot.conn, r["requested_date"])
     if not res.ok:
         ts = now()
@@ -269,7 +271,7 @@ async def mint_approve(inter: discord.Interaction, req_id: int):
         await bot.conn.commit()
         await inter.response.send_message(
             f"No slot now lands on {fmt_date(r['requested_date'])}; request #{req_id} expired. "
-            f"Next available: {fmt(res.next_available)}.", ephemeral=True)
+            f"Next available: {fmt(res.next_available)}.")
         return
     ts = now()
     await bot.conn.execute(
@@ -281,21 +283,23 @@ async def mint_approve(inter: discord.Interaction, req_id: int):
                     action="request_approved", target_id=req_id,
                     details={"starts_at": res.starts_at})
     await inter.response.send_message(
-        f"Approved #{req_id}: <@{r['player_id']}> {r['coords']} at {fmt(res.starts_at)}.",
-        ephemeral=True)
+        f"Approved #{req_id}: <@{r['player_id']}> {r['coords']} at {fmt(res.starts_at)} "
+        f"(approved by <@{inter.user.id}>).")
 
 
 @bot.tree.command(name="mint_deny", description="[Council] Deny a pending request")
 @app_commands.describe(req_id="Request id", reason="Reason (required)")
 async def mint_deny(inter: discord.Interaction, req_id: int, reason: str):
     if not _council(inter):
-        await inter.response.send_message("Council only.", ephemeral=True); return
+        await inter.response.send_message("Council only.")
+        return
     async with bot.conn.execute(
         "SELECT player_id FROM requests WHERE id=? AND status='pending'", (req_id,)
     ) as cur:
         r = await cur.fetchone()
     if r is None:
-        await inter.response.send_message("No such pending request.", ephemeral=True); return
+        await inter.response.send_message("No such pending request.")
+        return
     ts = now()
     await bot.conn.execute(
         "UPDATE requests SET status='denied', denied_at=?, denied_by=?, denied_reason=? "
@@ -312,18 +316,20 @@ async def mint_deny(inter: discord.Interaction, req_id: int, reason: str):
 @app_commands.describe(reason="Reason (required)")
 async def mint_override_force_start(inter: discord.Interaction, reason: str):
     if not _council(inter):
-        await inter.response.send_message("Council only.", ephemeral=True); return
+        await inter.response.send_message("Council only.")
+        return
     async with bot.conn.execute(
         "SELECT id, request_id, player_id, coords FROM mints "
         "WHERE status='scheduled' ORDER BY starts_at ASC LIMIT 1"
     ) as cur:
         m = await cur.fetchone()
     if m is None:
-        await inter.response.send_message("No scheduled mint to force-start.", ephemeral=True); return
+        await inter.response.send_message("No scheduled mint to force-start.")
+        return
     ts = now()
-    start = day_floor(ts)  # cycles always run from 00:00 UTC
+    start = day_floor(ts)
     new_end = start + MINT_SECONDS
-    new_cd = start + CYCLE_SECONDS
+    new_cd = new_end + COOLDOWN_SECONDS
     await bot.conn.execute(
         "UPDATE mints SET starts_at=?, mint_ends_at=?, cooldown_ends_at=?, "
         "anchor_at=? WHERE id=?", (start, new_end, new_cd, start - CYCLE_SECONDS, m["id"]))
@@ -339,8 +345,8 @@ async def mint_override_force_start(inter: discord.Interaction, reason: str):
                     action="override_force_start", target_id=m["id"],
                     details={"reason": reason, "forced_at": ts})
     await inter.response.send_message(
-        f"Force-started #{m['request_id']} (<@{m['player_id']}> {m['coords']}) now.",
-        ephemeral=True)
+        f"Force-started #{m['request_id']} (<@{m['player_id']}> {m['coords']}) by "
+        f"<@{inter.user.id}>. Reason: {reason}")
 
 
 @bot.tree.command(name="mint_override_reorder",
@@ -350,13 +356,15 @@ async def mint_override_force_start(inter: discord.Interaction, reason: str):
 async def mint_override_reorder(inter: discord.Interaction, req_id: int,
                                 position: int, reason: str):
     if not _council(inter):
-        await inter.response.send_message("Council only.", ephemeral=True); return
+        await inter.response.send_message("Council only.")
+        return
     async with bot.conn.execute(
         "SELECT id FROM requests WHERE id=? AND status='scheduled'", (req_id,)
     ) as cur:
         r = await cur.fetchone()
     if r is None:
-        await inter.response.send_message("Request is not scheduled.", ephemeral=True); return
+        await inter.response.send_message("Request is not scheduled.")
+        return
     async with bot.conn.execute(
         "SELECT m.id, m.request_id, m.player_id, m.coords, m.starts_at "
         "FROM mints m WHERE m.status='scheduled' ORDER BY m.starts_at ASC"
@@ -366,16 +374,17 @@ async def mint_override_reorder(inter: discord.Interaction, req_id: int,
     moved = [m for m in sched if m["request_id"] == req_id][0]
     rest = [m for m in sched if m["request_id"] != req_id]
     rest.insert(pos, moved)
-    # Players trade places; the booked dates themselves stay put.
     starts = [m["starts_at"] for m in sched]
     for m, new_start in zip(rest, starts):
+        new_end = new_start + MINT_SECONDS
+        new_cd = new_end + COOLDOWN_SECONDS
         await bot.conn.execute(
             "UPDATE mints SET starts_at=?, mint_ends_at=?, cooldown_ends_at=? WHERE id=?",
-            (new_start, new_start + MINT_SECONDS, new_start + CYCLE_SECONDS, m["id"]))
+            (new_start, new_end, new_cd, m["id"]))
         await bot.conn.execute("DELETE FROM events WHERE mint_id=?", (m["id"],))
         for et, due in (("mint_start", new_start),
-                        ("mint_end", new_start + MINT_SECONDS),
-                        ("cooldown_end", new_start + CYCLE_SECONDS)):
+                        ("mint_end", new_end),
+                        ("cooldown_end", new_cd)):
             await bot.conn.execute(
                 "INSERT OR IGNORE INTO events (mint_id, event_type, due_at) VALUES (?,?,?)",
                 (m["id"], et, due))
@@ -384,7 +393,8 @@ async def mint_override_reorder(inter: discord.Interaction, req_id: int,
                     action="override_reorder", target_id=req_id,
                     details={"reason": reason, "position": pos + 1})
     await inter.response.send_message(
-        f"Reordered request #{req_id} to position {pos + 1}.", ephemeral=True)
+        f"Reordered request #{req_id} to position {pos + 1} by <@{inter.user.id}>. "
+        f"Reason: {reason}")
 
 
 @bot.tree.command(name="mint_override_cancel",
@@ -392,14 +402,16 @@ async def mint_override_reorder(inter: discord.Interaction, req_id: int,
 @app_commands.describe(req_id="Request id", reason="Reason (required)")
 async def mint_override_cancel(inter: discord.Interaction, req_id: int, reason: str):
     if not _council(inter):
-        await inter.response.send_message("Council only.", ephemeral=True); return
+        await inter.response.send_message("Council only.")
+        return
     async with bot.conn.execute(
         "SELECT m.id, m.status FROM mints m WHERE m.request_id=?", (req_id,)
     ) as cur:
         m = await cur.fetchone()
     if m is None or m["status"] in ("started", "completed"):
         await inter.response.send_message(
-            "No unstarted scheduled mint for that request.", ephemeral=True); return
+            "No unstarted scheduled mint for that request.")
+        return
     ts = now()
     await bot.conn.execute(
         "UPDATE mints SET status='cancelled' WHERE id=?", (m["id"],))
@@ -412,7 +424,8 @@ async def mint_override_cancel(inter: discord.Interaction, req_id: int, reason: 
                     action="override_cancel", target_id=req_id,
                     details={"reason": reason})
     await inter.response.send_message(
-        f"Cancelled scheduled request #{req_id}. Slot freed.", ephemeral=True)
+        f"Cancelled scheduled request #{req_id} by <@{inter.user.id}>. "
+        f"Slot freed. Reason: {reason}")
 
 
 @bot.tree.command(name="mint_override_coords",
@@ -421,14 +434,16 @@ async def mint_override_cancel(inter: discord.Interaction, req_id: int, reason: 
 async def mint_override_coords(inter: discord.Interaction, req_id: int,
                                coords: str, reason: str):
     if not _council(inter):
-        await inter.response.send_message("Council only.", ephemeral=True); return
+        await inter.response.send_message("Council only.")
+        return
     async with bot.conn.execute(
         "SELECT coords, status FROM requests WHERE id=? AND status IN ('approved','scheduled')",
         (req_id,),
     ) as cur:
         r = await cur.fetchone()
     if r is None:
-        await inter.response.send_message("Request not approved/scheduled.", ephemeral=True); return
+        await inter.response.send_message("Request not approved/scheduled.")
+        return
     old = r["coords"]
     await bot.conn.execute("UPDATE requests SET coords=? WHERE id=?", (coords, req_id))
     await bot.conn.execute("UPDATE mints SET coords=? WHERE request_id=?", (coords, req_id))
@@ -437,7 +452,8 @@ async def mint_override_coords(inter: discord.Interaction, req_id: int,
                     action="override_coords", target_id=req_id,
                     details={"reason": reason, "before": old, "after": coords})
     await inter.response.send_message(
-        f"Coords for #{req_id}: {old} → {coords}.", ephemeral=True)
+        f"Coords for #{req_id}: {old} → {coords} by <@{inter.user.id}>. "
+        f"Reason: {reason}")
 
 
 if __name__ == "__main__":
