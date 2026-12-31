@@ -10,18 +10,38 @@ import asyncio
 import re
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 
 import aiosqlite
 
 from . import audit
-from .clock import day_floor, day_start, fmt, fmt_day, fmt_end, now
+from .clock import day_floor, day_start, fmt, fmt_day, fmt_end, now, utc_date
 from .slots import (
-    CYCLE_SECONDS, MINT_SECONDS, SlotResult, player_has_active, resolve_slot,
+    CYCLE_SECONDS, MINT_SECONDS, SlotResult, blocking_mint, is_start_day, player_has_active,
+    resolve_slot,
 )
+
+NO_COORDS = "not set"  # an imported mint whose village is not known yet
 
 
 class BookingError(Exception):
     """A refusal, worded for the person who asked."""
+
+
+@dataclass(frozen=True)
+class ImportRow:
+    """A mint from the hand-kept list."""
+    start: int
+    player_id: str
+    coords: str
+    name: str  # for messages only
+
+
+@dataclass
+class ImportPlan:
+    new: list[ImportRow] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
 
 
 def clean_coords(text: str) -> str:
@@ -95,12 +115,17 @@ class Bookings:
             "cooldown_ends_at, status FROM mints "
             "WHERE status IN ('started','scheduled') ORDER BY starts_at ASC")
 
-    async def pending_outside(self, channel_id: int) -> list[aiosqlite.Row]:
-        """Pending requests with no review card in the given channel."""
+    async def cards_to_post(self, channel_id: int) -> list[aiosqlite.Row]:
+        """
+        Requests that need a review card in the given channel: pending ones without
+        one there, and booked or running mints without one anywhere.
+        """
         return await self._all(
-            "SELECT id, review_channel_id, review_message_id FROM requests "
-            "WHERE status='pending' AND (review_message_id IS NULL "
-            "OR review_channel_id != ?) ORDER BY id", (str(channel_id),))
+            "SELECT r.id, r.review_channel_id, r.review_message_id FROM requests r "
+            "LEFT JOIN mints m ON m.request_id = r.id "
+            "WHERE (r.status='pending' AND (r.review_message_id IS NULL "
+            "OR r.review_channel_id != ?)) OR (r.review_message_id IS NULL "
+            "AND m.status IN ('scheduled','started')) ORDER BY r.id", (str(channel_id),))
 
     async def open_cards(self) -> list[aiosqlite.Row]:
         """Requests with a review card that council can still act on."""
@@ -177,14 +202,7 @@ class Bookings:
             await self.conn.execute(
                 "UPDATE requests SET status='scheduled', approved_at=?, approved_by=? "
                 "WHERE id=?", (now(), actor_id, req_id))
-            async with self.conn.execute(
-                "INSERT INTO mints (request_id, player_id, coords, anchor_at, starts_at, "
-                "mint_ends_at, cooldown_ends_at, status) VALUES (?,?,?,?,?,?,?,'scheduled')",
-                (req_id, r["player_id"], r["coords"], start - CYCLE_SECONDS, start,
-                 start + MINT_SECONDS, start + CYCLE_SECONDS),
-            ) as cur:
-                mint_id = cur.lastrowid
-            await self._move(mint_id, start)
+            await self._book(req_id, r["player_id"], r["coords"], start)
             await audit.log(self.conn, actor_id=actor_id, actor_type="council",
                             action="request_approved", target_id=req_id,
                             details={"starts_at": start})
@@ -199,6 +217,72 @@ class Bookings:
             await audit.log(self.conn, actor_id=actor_id, actor_type="council",
                             action="request_denied", target_id=req_id,
                             details={"reason": reason})
+
+    # --- import of the hand-kept list ----------------------------------
+
+    async def plan_import(self, rows: list[ImportRow]) -> ImportPlan:
+        """
+        Sort the rows into what can be booked, what is skipped and what is wrong.
+        Rows that are over or already booked are skipped, so a list can be sent twice.
+        """
+        plan = ImportPlan()
+        dates: set[int] = set()
+        players: set[str] = set()
+        for r in rows:
+            what = f"{fmt_day(r.start)} <@{r.player_id}>"
+            if r.start + MINT_SECONDS <= now():
+                plan.skipped.append(f"{what}: already over")
+                continue
+            active = await self.active_for(r.player_id)
+            other = await blocking_mint(self.conn, r.start)
+            if r.start in dates:
+                plan.problems.append(f"{what}: this date is in the list twice")
+            elif r.player_id in players:
+                plan.problems.append(f"{what}: this player is in the list twice")
+            elif active and active["starts_at"] == r.start:
+                plan.skipped.append(f"{what}: already booked (#{active['id']})")
+            elif active:
+                plan.problems.append(
+                    f"{what}: already has request #{active['id']} for "
+                    f"{fmt_day(active['starts_at'] or day_start(active['requested_date']))}")
+            elif r.start <= now() and r.coords == NO_COORDS:
+                plan.problems.append(f"{what}: this mint is running, so it needs coords")
+            elif not is_start_day(r.start):
+                plan.problems.append(f"{what}: mints only start every third day "
+                                     "(1, 4, 7 Jan and so on)")
+            elif other:
+                plan.problems.append(
+                    f"{what}: overlaps the mint of <@{other['player_id']}> on "
+                    f"{fmt_day(other['starts_at'])} (#{other['request_id']})")
+            else:
+                plan.new.append(r)
+            dates.add(r.start)
+            players.add(r.player_id)
+        return plan
+
+    async def import_mints(self, rows: list[ImportRow], actor_id: str) -> list[int]:
+        """Book all of them or, if anything is wrong, none. Returns the request ids."""
+        ids = []
+        async with self._write():
+            plan = await self.plan_import(rows)
+            if plan.problems:
+                raise BookingError("Nothing was imported, the schedule has changed. "
+                                   "Send the list again.\n" + "\n".join(plan.problems[:10]))
+            for r in plan.new:
+                ts = now()
+                async with self.conn.execute(
+                    "INSERT INTO requests (player_id, coords, requested_date, horizon_at, "
+                    "requested_at, approved_at, approved_by, note, status) "
+                    "VALUES (?,?,?,?,?,?,?,'Imported from the old list','scheduled')",
+                    (r.player_id, r.coords, utc_date(r.start), ts, ts, ts, actor_id),
+                ) as cur:
+                    req_id = cur.lastrowid
+                await self._book(req_id, r.player_id, r.coords, r.start)
+                await audit.log(self.conn, actor_id=actor_id, actor_type="council",
+                                action="mint_imported", target_id=req_id,
+                                details={"coords": r.coords, "starts_at": r.start})
+                ids.append(req_id)
+        return ids
 
     # --- council overrides ---------------------------------------------
 
@@ -321,6 +405,16 @@ class Bookings:
         await self.conn.execute(
             "UPDATE requests SET status='cancelled', cancelled_at=?, cancelled_by=? "
             "WHERE id=?", (now(), actor_id, r["id"]))
+
+    async def _book(self, req_id: int, player_id: str, coords: str, start: int) -> None:
+        async with self.conn.execute(
+            "INSERT INTO mints (request_id, player_id, coords, anchor_at, starts_at, "
+            "mint_ends_at, cooldown_ends_at, status) VALUES (?,?,?,?,?,?,?,'scheduled')",
+            (req_id, player_id, coords, start - CYCLE_SECONDS, start,
+             start + MINT_SECONDS, start + CYCLE_SECONDS),
+        ) as cur:
+            mint_id = cur.lastrowid
+        await self._move(mint_id, start)
 
     async def _move(self, mint_id: int, start: int) -> None:
         """Set a mint's times and rebuild its notifications."""
