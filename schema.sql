@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS events (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     mint_id     INTEGER NOT NULL REFERENCES mints(id) ON DELETE CASCADE,
     event_type  TEXT    NOT NULL
-        CHECK (event_type IN ('mint_start','mint_end','cooldown_end')),
+        -- cooldown_end is only used by older versions of the bot
+        CHECK (event_type IN ('mint_start','mint_day2','mint_end','cooldown_end')),
     due_at      INTEGER NOT NULL,
     sent_at     INTEGER,
     UNIQUE (mint_id, event_type)

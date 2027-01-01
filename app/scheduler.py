@@ -8,7 +8,7 @@ from typing import Awaitable, Callable
 import aiosqlite
 
 from . import announce, db
-from .clock import now
+from .clock import DAY, now
 from .slots import expire_stale_pending
 
 log = logging.getLogger("mintbot.scheduler")
@@ -85,11 +85,11 @@ class Scheduler:
                                                      r["requested_date"]))
 
             async with conn.execute(
-                "SELECT e.id, e.mint_id, e.event_type, m.player_id, m.coords, "
-                "       m.starts_at, m.mint_ends_at, m.cooldown_ends_at "
+                "SELECT e.id, e.mint_id, e.event_type, e.due_at, "
+                "       m.player_id, m.coords, m.mint_ends_at "
                 "FROM events e JOIN mints m ON m.id = e.mint_id "
                 "WHERE e.sent_at IS NULL AND e.due_at <= ? "
-                # Back-to-back mints: close the old cooldown before the new start.
+                # If one mint ends as another starts, close the old one first.
                 "ORDER BY e.due_at ASC, e.event_type = 'mint_start' ASC", (now(),)
             ) as cur:
                 due = await cur.fetchall()
@@ -105,16 +105,21 @@ class Scheduler:
 
     async def _dispatch(self, conn: aiosqlite.Connection, ev: aiosqlite.Row) -> None:
         et = ev["event_type"]
-        if et == "mint_start":
-            await self.send(announce.mint_start(
-                ev["player_id"], self.link(ev["coords"]),
-                ev["starts_at"], ev["mint_ends_at"], ev["cooldown_ends_at"]))
-            await conn.execute(
-                "UPDATE mints SET status='started', started_at=? "
-                "WHERE id=? AND status='scheduled'",
-                (now(), ev["mint_id"]),
-            )
-            await conn.commit()
+        # Each message is about one day. After downtime, days that are over are
+        # skipped; only the mint's status is brought up to date.
+        is_today = ev["due_at"] > now() - DAY
+
+        if et in ("mint_start", "mint_day2"):
+            if is_today:
+                await self.send(announce.minting(
+                    ev["player_id"], self.link(ev["coords"]), ev["mint_ends_at"]))
+            if et == "mint_start":
+                await conn.execute(
+                    "UPDATE mints SET status='started', started_at=? "
+                    "WHERE id=? AND status='scheduled'",
+                    (now(), ev["mint_id"]),
+                )
+                await conn.commit()
 
         elif et == "mint_end":
             await conn.execute(
@@ -126,22 +131,20 @@ class Scheduler:
                 "(SELECT request_id FROM mints WHERE id=?)", (ev["mint_id"],)
             )
             await conn.commit()
-            nxt = await _next_scheduled(conn)
-            if nxt:
-                await self.send(announce.mint_end(
-                    ev["player_id"], self.link(ev["coords"]), ev["cooldown_ends_at"],
-                    nxt["player_id"], self.link(nxt["coords"]), nxt["starts_at"]))
-            else:
-                await self.send(announce.mint_end(
-                    ev["player_id"], self.link(ev["coords"]), ev["cooldown_ends_at"]))
+            # After Start Now another mint can be running on this one's day off.
+            if is_today and not await _someone_minting(conn):
+                nxt = await _next_scheduled(conn)
+                await self.send(announce.day_off(
+                    nxt["player_id"], self.link(nxt["coords"]), nxt["starts_at"])
+                    if nxt else announce.day_off())
 
-        elif et == "cooldown_end":
-            nxt = await _next_scheduled(conn)
-            if nxt:
-                await self.send(announce.cooldown_end(
-                    nxt["player_id"], self.link(nxt["coords"]), nxt["starts_at"]))
-            else:
-                await self.send(announce.cooldown_end())
+
+async def _someone_minting(conn: aiosqlite.Connection) -> bool:
+    async with conn.execute(
+        "SELECT 1 FROM mints WHERE status IN ('scheduled','started') "
+        "AND starts_at <= ? AND mint_ends_at > ? LIMIT 1", (now(), now())
+    ) as cur:
+        return await cur.fetchone() is not None
 
 
 async def _next_scheduled(conn: aiosqlite.Connection) -> aiosqlite.Row | None:
