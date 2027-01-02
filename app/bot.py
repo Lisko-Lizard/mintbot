@@ -244,7 +244,7 @@ async def _council(inter: discord.Interaction) -> bool:
                   description="[Council] Choose the channels for requests, reviews and notifications")
 @app_commands.describe(request_channel="Where players request a mint (only the panel is posted here)",
                        review_channel="Where council approves or denies",
-                       notification_channel="Where started, ended and upcoming mints are announced",
+                       notification_channel="Where the daily message about who is minting goes",
                        ping_role="Role to ping on each new request (leave empty for no ping)")
 @app_commands.guild_only()
 async def mint_setup(inter: discord.Interaction, request_channel: discord.TextChannel,

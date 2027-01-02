@@ -140,7 +140,7 @@ class Flow(Base):
         self.assertFalse(await self.b.cancel_mint(two, "council", "x"))  # not started yet
         self.time = day_start("2027-01-03") + 5
         await Scheduler(self.path, send)._tick()
-        self.assertEqual(send.await_count, 1)  # only the start; no "mint complete"
+        self.assertEqual(send.await_count, 1)  # only the start, nothing on days 2 and 3
 
     async def test_finished_mint_cannot_be_cancelled(self):
         req = await self.book("p", "2027-01-01")
@@ -201,17 +201,66 @@ class Scheduling(Base):
             sent.append(text)
 
         s = Scheduler(self.path, send)
-        for date in ("2027-01-01", "2027-01-03", "2027-01-04"):
-            self.time = day_start(date) + 10
+        for day in range(1, 11):
+            self.time = day_start(f"2027-01-{day:02}") - 1
+            await s._tick()  # nothing is sent early
+            self.assertEqual(len(sent), min(day - 1, 6))
+            self.time += 11
             await s._tick()
             await s._tick()  # nothing is sent twice
-        self.assertEqual(len(sent), 4)
-        self.assertIn("<@early> minting", sent[0])
-        self.assertIn("ends 2 Jan 23:59 UTC; day off until 3 Jan 23:59 UTC", sent[0])
-        self.assertIn("Next mint: <@late> at 512|487 (4 Jan 00:00 UTC)", sent[1])
-        self.assertIn("Day off is over", sent[2])
-        self.assertIn("<@late> minting", sent[3])
-        self.assertFalse([t for t in sent if "202" in t], "a year leaked into a message")
+        early = "<@early> minting at 512|487. Mint ends 2 Jan 23:59 UTC."
+        late = "<@late> minting at 512|487. Mint ends 5 Jan 23:59 UTC."
+        self.assertEqual(sent, [
+            early, early, "No one minting today. Next mint: <@late> at 512|487 on 4 Jan.",
+            late, late, "No one minting today. Queue empty."])
+
+    async def test_days_missed_while_offline_are_skipped(self):
+        one, two = await self.book("p", "2027-01-01"), await self.book("q", "2027-01-04")
+        send = mock.AsyncMock()
+        self.time = day_start("2027-01-05") + 3600
+        await Scheduler(self.path, send)._tick()
+        send.assert_awaited_once_with("<@q> minting at 512|487. Mint ends 5 Jan 23:59 UTC.")
+        self.assertEqual([(await self.b.get(r))["mint_status"] for r in (one, two)],
+                         ["completed", "started"])
+
+    async def test_no_day_off_message_while_someone_else_is_minting(self):
+        await self.book("p", "2027-01-01")
+        two = await self.book("q", "2027-01-04")
+        send = mock.AsyncMock()
+        s = Scheduler(self.path, send)
+        self.time = day_start("2027-01-02") + 5
+        await s._tick()
+        await self.b.force_start(two, "council", "x")
+        await s._tick()
+        self.time = day_start("2027-01-03") + 5
+        await s._tick()
+        self.assertEqual([c.args[0][:12] for c in send.await_args_list],
+                         ["<@p> minting", "<@q> minting", "<@q> minting"])
+
+    async def test_mints_booked_before_the_daily_messages(self):
+        await self.book("p", "2027-01-01")
+        await self.book("q", "2027-01-04")
+        await self.conn.executescript(
+            "DROP TABLE events;"
+            "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "mint_id INTEGER NOT NULL REFERENCES mints(id) ON DELETE CASCADE, "
+            "event_type TEXT NOT NULL "
+            "CHECK (event_type IN ('mint_start','mint_end','cooldown_end')), "
+            "due_at INTEGER NOT NULL, sent_at INTEGER, UNIQUE (mint_id, event_type));"
+            "INSERT INTO events (mint_id, event_type, due_at) "
+            "SELECT id, 'mint_start', starts_at FROM mints "
+            "UNION ALL SELECT id, 'mint_end', mint_ends_at FROM mints "
+            "UNION ALL SELECT id, 'cooldown_end', cooldown_ends_at FROM mints;"
+            # The first mint was already announced by the old version.
+            "UPDATE mints SET status='started' WHERE player_id='p';"
+            "UPDATE events SET sent_at=1 WHERE mint_id=1 AND event_type='mint_start';")
+        send = mock.AsyncMock()
+        for day in range(1, 8):
+            self.time = day_start(f"2027-01-{day:02}") + 5
+            await Scheduler(self.path, send)._tick()
+        self.assertEqual([c.args[0][:12] for c in send.await_args_list],
+                         ["<@p> minting", "No one minti", "<@q> minting", "<@q> minting",
+                          "No one minti"])
 
     async def test_expiry_after_the_date(self):
         req = await self.b.create("p", "1|2", "2027-01-01")

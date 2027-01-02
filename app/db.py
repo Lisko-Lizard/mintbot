@@ -13,6 +13,30 @@ _ADDED_REQUEST_COLUMNS = {
     "dm_failed": "INTEGER NOT NULL DEFAULT 0",
 }
 
+# SQLite can't change a CHECK, so the table is rebuilt with the new event type.
+_ADD_DAY2_EVENTS = """
+BEGIN IMMEDIATE;
+CREATE TABLE new_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    mint_id     INTEGER NOT NULL REFERENCES mints(id) ON DELETE CASCADE,
+    event_type  TEXT    NOT NULL
+        CHECK (event_type IN ('mint_start','mint_day2','mint_end','cooldown_end')),
+    due_at      INTEGER NOT NULL,
+    sent_at     INTEGER,
+    UNIQUE (mint_id, event_type)
+);
+INSERT INTO new_events (id, mint_id, event_type, due_at, sent_at)
+    SELECT id, mint_id, event_type, due_at, sent_at FROM events
+    WHERE event_type != 'cooldown_end' OR sent_at IS NOT NULL;
+INSERT INTO new_events (mint_id, event_type, due_at)
+    SELECT id, 'mint_day2', starts_at + 86400 FROM mints
+    WHERE status IN ('scheduled','started');
+DROP TABLE events;
+ALTER TABLE new_events RENAME TO events;
+CREATE INDEX idx_events_due ON events(sent_at, due_at);
+COMMIT;
+"""
+
 
 async def connect(db_path: str) -> aiosqlite.Connection:
     pathlib.Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -36,3 +60,8 @@ async def init_schema(conn: aiosqlite.Connection) -> None:
         if name not in have:
             await conn.execute(f"ALTER TABLE requests ADD COLUMN {name} {spec}")
     await conn.commit()
+    # Databases created before the daily messages have no event for day 2 of a mint.
+    async with conn.execute("SELECT sql FROM sqlite_master WHERE name='events'") as cur:
+        events_sql = (await cur.fetchone())["sql"]
+    if "mint_day2" not in events_sql:
+        await conn.executescript(_ADD_DAY2_EVENTS)

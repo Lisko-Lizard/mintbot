@@ -53,10 +53,10 @@ class Announcements(Base):
             sent.append(text)
 
         s = Scheduler(self.path, send, link=v.link)
-        for date in ("2027-01-01", "2027-01-03", "2027-01-04"):
+        for date in ("2027-01-01", "2027-01-02", "2027-01-03", "2027-01-04"):
             self.time = day_start(date) + 5
             await s._tick()
-        self.assertEqual([t.count(f"[512|487](<{URL}>)") for t in sent], [1, 2, 1])
+        self.assertEqual([t.count(f"[512|487](<{URL}>)") for t in sent], [1, 1, 1])
 
 
 class Picture(Base):

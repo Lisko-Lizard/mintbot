@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 import aiosqlite
 
 from . import audit
-from .clock import day_floor, day_start, fmt, fmt_day, fmt_end, now, utc_date
+from .clock import DAY, day_floor, day_start, fmt, fmt_day, fmt_end, now, utc_date
 from .slots import (
     CYCLE_SECONDS, MINT_SECONDS, SlotResult, blocking_mint, is_start_day, player_has_active,
     resolve_slot,
@@ -418,13 +418,13 @@ class Bookings:
 
     async def _move(self, mint_id: int, start: int) -> None:
         """Set a mint's times and rebuild its notifications."""
-        end, cooldown_end = start + MINT_SECONDS, start + CYCLE_SECONDS
+        end = start + MINT_SECONDS
         await self.conn.execute(
             "UPDATE mints SET starts_at=?, mint_ends_at=?, cooldown_ends_at=? WHERE id=?",
-            (start, end, cooldown_end, mint_id))
+            (start, end, start + CYCLE_SECONDS, mint_id))
         await self.conn.execute("DELETE FROM events WHERE mint_id=?", (mint_id,))
-        for event, due in (("mint_start", start), ("mint_end", end),
-                           ("cooldown_end", cooldown_end)):
+        for event, due in (("mint_start", start), ("mint_day2", start + DAY),
+                           ("mint_end", end)):
             await self.conn.execute(
                 "INSERT INTO events (mint_id, event_type, due_at) VALUES (?,?,?)",
                 (mint_id, event, due))

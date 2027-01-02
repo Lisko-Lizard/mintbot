@@ -29,7 +29,7 @@ Replies are only visible to the person who clicked. There are two slash commands
 - Trade Spot moves a mint to a free start day, or trades dates with the player who has it. Mints that have started can't be traded.
 - A started mint can only be cancelled, by council. Its date and coords can no longer change.
 - requested_date is never rewritten; assigned starts_at lives on the mints row.
-- Mint announcements go to the notification channel; approvals and denials go to the player by DM. T-24h reminder is merged into the previous mint's end message. Ping on start only.
+- The notification channel gets one message at 00:00 UTC on each day of a cycle: who is minting on days 1 and 2, and "No one minting today" with the next mint on day 3. Nothing is posted on days nobody has booked. After downtime, days that are over are skipped. Approvals and denials go to the player by DM.
 - Council = anyone with a role that has "council" in its name, or a role named mod or mods. One of them is enough. More roles can be allowed by id in `EXTRA_APPROVER_ROLE_IDS` (comma-separated).
 - All timestamps UTC, displayed as 1 Jan 00:00 UTC (no year). End times are shown as 23:59.
 
@@ -46,7 +46,7 @@ Replies are only visible to the person who clicked. There are two slash commands
 |---|---|
 | Request | Only the panel with the Request Mint button |
 | Review | New requests with Approve and Deny; keep it private to council |
-| Notification | Mint started, mint ended, day off over, request expired |
+| Notification | The daily message, a cancelled running mint, an expired request |
 
 Add `ping_role` to ping a role on each new request. Run `/mint_setup` again to change channels; waiting reviews move along, and the panel is kept if its channel stays the same. Requests made before setup are saved and posted for review once it has been run. Until then notifications go to `MINT_CHANNEL_ID`.
 
